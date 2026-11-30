@@ -135,11 +135,26 @@
     async function enriquecerCatalogo(catalogo, preparacion) {
         const resultado = preparacion ? await preparacion : await prepararLecturaCatalogo();
         const filas = Array.isArray(resultado?.lectura) ? resultado.lectura : null;
-        if (!filas || !Array.isArray(catalogo?.platos)) return catalogo;
+        if (!Array.isArray(catalogo?.platos)) return catalogo;
+        if (!filas) {
+            // En ejecución real, fallo de RPC = no vender con datos desactualizados.
+            if (window.LaFondaDB?.rpc) for (const plato of catalogo.platos) {
+                plato.stock_hoy = 0; plato.disponible_hoy = false;
+            }
+            return catalogo;
+        }
         const inventario = new Map(filas.map(item => [Number(item.id), item]));
         for (const plato of catalogo.platos) {
             const registro = inventario.get(Number(plato.id));
-            if (!registro) continue;
+            if (!registro) {
+                // Si la RPC responde pero omite el producto, no vender con stock de caché.
+                plato.stock_hoy = 0; plato.disponible_hoy = false;
+                continue;
+            }
+            for (const campo of ['grupo_stock','unidades_por_presentacion','unidades_stock','familia_id','familia_nombre','variante_etiqueta','variante_orden','familia_publicada']) {
+                if (Object.hasOwn(registro, campo)) plato[campo] = registro[campo];
+            }
+            if (registro.familia_publicada === false) plato.activo = false;
             if (registro.stock_hoy !== null && registro.stock_hoy !== undefined) {
                 const cantidad = Number(registro.stock_hoy);
                 if (Number.isFinite(cantidad)) plato.stock_hoy = Math.max(0, cantidad);
@@ -190,7 +205,7 @@
             };
         }
 
-        const publicado = item.disponible !== false && item.activo !== false;
+        const publicado = item.disponible !== false && item.activo !== false && item.familia_publicada !== false;
 
         if (!publicado) {
             return {
@@ -358,24 +373,63 @@
         }
 
         if (tipo === "COMBO") {
-            return validarCombo(producto, catalogo);
+            const r = validarProductos([producto], catalogo);
+            return r.ok ? { ok: true, combo: buscarCombo(catalogo, producto.id) } : { ok: false, mensaje: r.errores[0] };
         }
 
         return { ok: true };
     }
 
+    // Agrega demanda por ID y por familia; incluye componentes de combos y extras.
     function validarProductos(productos, catalogo) {
         const errores = [];
-
-        for (const producto of productos || []) {
-            const resultado = validarProducto(producto, catalogo);
-            if (!resultado.ok) errores.push(resultado.mensaje);
-        }
-
-        return {
-            ok: errores.length === 0,
-            errores
+        const demanda = new Map();
+        const grupos = new Map();
+        const sumar = (id, cantidad) => {
+            if (!Number.isSafeInteger(cantidad) || cantidad <= 0) {
+                errores.push("Cantidad de producto inválida."); return;
+            }
+            demanda.set(String(id), (demanda.get(String(id)) || 0) + cantidad);
         };
+        for (const producto of productos || []) {
+            const tipo = String(producto?.tipo || "PLATO").toUpperCase();
+            const cantidad = Number(producto.cantidad ?? producto.qty ?? 1);
+            if (!Number.isSafeInteger(cantidad) || cantidad <= 0) { errores.push("Cantidad de producto inválida."); continue; }
+            if (tipo === "COMBO") {
+                const combo = buscarCombo(catalogo, producto.id);
+                if (!combo || combo.activo === false || !Array.isArray(combo.items) || !combo.items.length) {
+                    errores.push(`${producto.nombre || "El combo"} no tiene componentes disponibles.`); continue;
+                }
+                for (const componente of combo.items) {
+                    const id = componente.plato_id ?? componente.id;
+                    const unidades = Number(componente.cantidad ?? 1);
+                    if (id == null || !Number.isSafeInteger(unidades) || unidades <= 0) { errores.push("Componente de combo inválido."); continue; }
+                    sumar(id, unidades * cantidad);
+                }
+            } else if (tipo === "PLATO" || tipo === "PERSONALIZADO") sumar(producto.id, cantidad);
+            else errores.push("Tipo de producto no disponible.");
+        }
+        for (const [id, cantidad] of demanda) {
+            const r = validarPlato({id, cantidad}, catalogo);
+            if (!r.ok) { errores.push(r.mensaje); continue; }
+            const p = r.plato;
+            if (p.grupo_stock == null) continue;
+            const factor = Number(p.unidades_por_presentacion);
+            const saldo = Number(p.unidades_stock);
+            if (!Number.isSafeInteger(factor) || factor <= 0 || p.unidades_stock == null || !Number.isSafeInteger(saldo) || saldo < 0) {
+                errores.push("No se pudo verificar el stock compartido."); continue;
+            }
+            const clave = String(p.grupo_stock);
+            const g = grupos.get(clave) || { demanda: 0, saldo, nombre: p.familia_nombre || p.nombre || "familia" };
+            g.demanda += cantidad * factor;
+            g.saldo = Math.min(g.saldo, saldo);
+            grupos.set(clave, g);
+        }
+        for (const g of grupos.values()) {
+            if (!Number.isSafeInteger(g.demanda) || g.demanda > g.saldo)
+                errores.push(`${g.nombre}: stock compartido insuficiente (solicitas ${g.demanda} unidades base y quedan ${g.saldo}).`);
+        }
+        return { ok: errores.length === 0, errores };
     }
 
     function esErrorStockServidor(error) {

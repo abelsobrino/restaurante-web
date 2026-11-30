@@ -541,15 +541,15 @@ function modificarCantidad(
             cantidad: producto.cantidad + 1
         };
 
-        const validacionStock =
-            validarStockProductoCarrito(
-                productoPrueba
-            );
+        const candidato = carritoState.productos.map(p => p === producto ? productoPrueba : p);
+        const validacionStock = window.LaFondaStock && carritoState.catalogo
+            ? window.LaFondaStock.validarProductos(candidato, carritoState.catalogo)
+            : {ok:true, errores:[]};
 
         if (!validacionStock.ok) {
 
             mostrarEstadoCarrito(
-                validacionStock.mensaje ||
+                validacionStock.errores?.[0] ||
                 "No hay stock suficiente para aumentar la cantidad.",
                 "error"
             );

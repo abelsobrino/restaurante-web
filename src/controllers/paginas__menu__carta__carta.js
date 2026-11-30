@@ -2,7 +2,7 @@ import { mostrarAviso } from '../services/avisos.js';
 import { configurarCarritoFlotante } from "../services/floating-cart.js";
 // Controlador original adaptado al ciclo de vida de cada ruta React.
 export function setup(scope) {
-    const { document, window, setTimeout } = scope;
+    const { document, window, setTimeout, setInterval } = scope;
     const { LaFondaDB } = window;
 (function () {
 const CARRITO_KEY =
@@ -121,7 +121,7 @@ function guardarCatalogoCache(resultado) {
             for (const campo of ['stock_hoy','stock_actual_hoy','stock_diario',
                 'stock_disponible_hoy','disponible_hoy_cantidad','cantidad_hoy',
                 'stock_habilitado_hoy','stock_activo_hoy','gestiona_stock_hoy',
-                'control_stock_hoy','disponible_hoy','stock_fecha','fecha_stock']) {
+                'control_stock_hoy','disponible_hoy','stock_fecha','fecha_stock','grupo_stock','unidades_stock','unidades_por_presentacion']) {
                 delete plato[campo];
             }
         }
@@ -371,10 +371,12 @@ function agruparPlatos() {
         .forEach(
             plato => {
 
-                const informacion =
-                    extraerPorcion(
-                        plato.nombre
-                    );
+                if (plato.familia_publicada === false) return;
+                const explicita = plato.familia_id != null;
+                const informacion = explicita ? {
+                    base: plato.familia_nombre || plato.nombre,
+                    porcion: Number(plato.variante_orden ?? 0)
+                } : (Object.hasOwn(plato, "familia_id") ? null : extraerPorcion(plato.nombre));
 
                 if (!informacion) {
 
@@ -414,7 +416,7 @@ function agruparPlatos() {
 
                 }
 
-                const claveBase =
+                const claveBase = explicita ? `familia-${plato.familia_id}` :
 
                     `${String(
                         plato.categoria_id
@@ -894,6 +896,12 @@ function agregarAlCarrito(
                     actual.clave ===
                     producto.clave
             );
+
+    const candidato = existente
+        ? cartaState.carrito.map(p => p.clave === producto.clave ? {...p, cantidad: p.cantidad + 1} : p)
+        : [...cartaState.carrito, {...producto, cantidad: 1}];
+    const validacion = window.LaFondaStock?.validarProductos(candidato, cartaState.catalogo);
+    if (validacion && !validacion.ok) { toast(validacion.errores[0], "error"); return; }
 
     if (existente) {
 
@@ -1459,14 +1467,12 @@ function crearSelectorPorciones(
                                     }
                                     title="${
                                         disponible
-                                            ? `Porción x${Number(variante.porcion)}`
+                                            ? escaparCarta(variante.variante_etiqueta || `Porción x${Number(variante.porcion)}`)
                                             : "Agotado"
                                     }"
                                 >
 
-                                    x${Number(
-                                        variante.porcion
-                                    )}
+                                    ${escaparCarta(variante.variante_etiqueta || `x${Number(variante.porcion)}`)}
 
                                 </button>
 
@@ -2349,6 +2355,19 @@ window.addEventListener(
     refrescarCarritoCarta
 );
 
+let refrescandoDisponibilidad = false;
+async function refrescarDisponibilidadCarta() {
+    if (refrescandoDisponibilidad || !scope.active || !cartaState.catalogo.platos.length) return;
+    refrescandoDisponibilidad = true;
+    try {
+        const lectura = await window.LaFondaStock?.prepararLecturaCatalogo?.();
+        if (!scope.active) return;
+        await window.LaFondaStock?.enriquecerCatalogo?.(cartaState.catalogo, lectura);
+        if (!scope.active) return;
+        agruparPlatos(); aplicarFiltros(); renderizarCombos();
+    } finally { refrescandoDisponibilidad = false; }
+}
+
 async function iniciarPaginaCarta() {
     cartaState.categoria = "all";
     cartaState.seleccionPorGrupo = {};
@@ -2356,6 +2375,7 @@ async function iniciarPaginaCarta() {
     actualizarCarritoCarta();
     configurarEventosCarta();
     await cargarCatalogo();
+    if (scope.active) setInterval(() => { void refrescarDisponibilidadCarta(); }, 30000);
 }
 
 
